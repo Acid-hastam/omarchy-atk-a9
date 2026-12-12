@@ -1,0 +1,3 @@
+# ATK Dragonfly A9 / COMPX mice & NearLink receivers
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="373b", TAG+="uaccess", MODE="0660"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3554", TAG+="uaccess", MODE="0660"

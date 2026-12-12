@@ -1,0 +1,1039 @@
+#!/usr/bin/env python3
+"""atk-a9-ctl — Linux CLI & HID driver for ATK Dragonfly A9 / COMPX 0xFF02 mice.
+
+Pure Python 3 standard library; speaks the COMPX / ATK 0xFF02 17-byte HID
+protocol directly over /dev/hidraw*.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+import select
+import sys
+import time
+from pathlib import Path
+
+VERSION = "1.0.0"
+
+REPORT_ID = 0x08
+PAYLOAD_SIZE = 16
+WIRE_SIZE = 17
+CHECKSUM_TOTAL = 0x55
+MAX_EEPROM_CHUNK = 10
+
+CMD_RECEIVER_ONLINE = 0x03
+CMD_BATTERY = 0x04
+CMD_WRITE_EEPROM = 0x07
+CMD_READ_EEPROM = 0x08
+CMD_CURRENT_PROFILE = 0x0E
+CMD_SET_PROFILE = 0x0F
+CMD_CID_MID = 0x10
+CMD_VERSION = 0x12
+
+ADDR_SYSTEM = 0x0000
+ADDR_LIFT_OFF = 0x000A
+ADDR_DPI_BASE = 0x000C
+ADDR_STAGE_COLOR_BASE = 0x002C
+ADDR_DPI_LIGHT = 0x004C
+ADDR_BUTTON_BASE = (0x0060, 0x0068, 0x0070)
+ADDR_ADVANCED = 0x00A9
+ADDR_SENSOR_MODE = 0x00B5
+
+SUPPORTED_VIDS = (0x373B, 0x3554)
+
+RECEIVER_CEILINGS = {
+    0x1040: 8000,
+    0x101B: 8000,
+    0x1031: 8000,
+    0x111A: 8000,
+    0x111B: 8000,
+    0x1159: 8000,
+    0x115E: 8000,
+    0x11A7: 8000,
+    0x11C8: 8000,
+    0x11CD: 8000,
+    0x11CE: 8000,
+    0x11D8: 8000,
+    0x11D9: 8000,
+    0x11DC: 8000,
+    0x11F4: 8000,
+    0x11FD: 8000,
+    0x11FE: 8000,
+    0x1278: 8000,
+    0x1279: 8000,
+    0x127A: 8000,
+    0x127B: 8000,
+    0x12CC: 8000,
+    0x12E9: 8000,
+    0x1303: 8000,
+    0x101A: 1000,
+    0x104D: 1000,
+    0x1085: 1000,
+    0x10C9: 1000,
+    0x11A9: 4000,
+    0x1216: 1000,
+    0x133F: 1000,
+    0xF400: 1000,
+    0xF505: 4000,
+    0xF50B: 1000,
+    0xF58A: 1000,
+    0xF58D: 4000,
+    0xF58E: 1000,
+}
+
+RECEIVER_NAMES = {
+    0x10C9: "ATK NearLink Dongle",
+    0x1216: "ATK NK NANO Dongle",
+    0x1085: "ATK/VXE 1K Dongle",
+    0x11A9: "ATK 4K Dongle",
+    0x11D9: "ATK 8K Dongle",
+    0x11F4: "ATK 8K Tower Dongle",
+}
+
+# Known A9 / COMPX models mapped by (cid, mid): (name, sensor, family, min_dpi, max_dpi, max_polling)
+MODELS = {
+    (1, 3): ("ATK Dragonfly A9 Ultimate", "PAW3950Ultra", "ultra", 10, 42000, 8000),
+    (2, 83): ("ATK Dragonfly A9 Plus", "PAW3395", "step50", 100, 26000, 1000),
+    (2, 84): ("ATK Dragonfly A9", "PAW3395SE", "step50", 100, 18000, 1000),
+    (2, 85): ("ATK Dragonfly A9 Pro Max", "PAW3395Ultra", "step50", 100, 26000, 1000),
+    (2, 87): ("ATK Dragonfly A9 Ultra", "PAW3950Ultra", "ultra", 10, 42000, 8000),
+    (2, 99): ("ATK Dragonfly A9", "PAW3395SE", "step50", 100, 18000, 1000),
+    (2, 115): ("ATK Dragonfly A9 NB Ultra", "PAW3950Ultra", "ultra", 10, 42000, 8000),
+}
+
+POLLING_CODES = (
+    (0x08, 125),
+    (0x04, 250),
+    (0x02, 500),
+    (0x01, 1000),
+    (0x10, 2000),
+    (0x20, 4000),
+    (0x40, 8000),
+)
+POLLING_FROM_CODE = dict(POLLING_CODES)
+POLLING_TO_CODE = {hz: code for code, hz in POLLING_CODES}
+
+LOD_BY_CODE = {1: 1.0, 2: 2.0, 3: 0.7}
+CODE_BY_LOD = {"1": 1, "1.0": 1, "2": 2, "2.0": 2, "3": 3, "0.7": 3}
+
+DEBOUNCE_OPTIONS = (0, 1, 2, 4, 8, 15, 20)
+SLEEP_STEP_SECONDS = 10
+SLEEP_OPTIONS = (30, 60, 120, 180, 300, 600, 900, 1200, 1800)
+
+BUTTON_NAMES = ("Left", "Right", "Middle", "Back", "Forward", "Bottom")
+BUTTON_ACTIONS = {
+    "left": (0x01, 0x01, 0x00, "Left click"),
+    "right": (0x01, 0x02, 0x00, "Right click"),
+    "middle": (0x01, 0x04, 0x00, "Middle click"),
+    "back": (0x01, 0x08, 0x00, "Back"),
+    "forward": (0x01, 0x10, 0x00, "Forward"),
+    "dpi_cycle": (0x02, 0x01, 0x00, "DPI cycle"),
+    "dpi_up": (0x02, 0x02, 0x00, "DPI up"),
+    "dpi_down": (0x02, 0x03, 0x00, "DPI down"),
+    "disabled": (0x00, 0x00, 0x00, "Disabled"),
+}
+DEFAULT_BUTTONS = ("left", "right", "middle", "back", "forward", "dpi_cycle")
+
+
+class ProtocolError(Exception):
+    pass
+
+
+class PermissionDenied(ProtocolError):
+    pass
+
+
+class DeviceNotFound(ProtocolError):
+    pass
+
+
+def checksum(payload15: bytes) -> int:
+    return (CHECKSUM_TOTAL - ((REPORT_ID + sum(payload15)) & 0xFF)) & 0xFF
+
+
+def build_frame(cmd: int, body: bytes = b"") -> bytes:
+    payload = bytearray(PAYLOAD_SIZE)
+    payload[0] = cmd & 0xFF
+    payload[1:1 + len(body)] = body
+    payload[15] = checksum(bytes(payload[:15]))
+    return bytes(payload)
+
+
+def build_read(addr: int, length: int) -> bytes:
+    return build_frame(CMD_READ_EEPROM, bytes((0, (addr >> 8) & 0xFF, addr & 0xFF, length)))
+
+
+def build_write(addr: int, data: bytes) -> bytes:
+    return build_frame(CMD_WRITE_EEPROM, bytes((0, (addr >> 8) & 0xFF, addr & 0xFF, len(data))) + bytes(data))
+
+
+def decode_report(raw: bytes) -> bytes | None:
+    if not raw:
+        return None
+    if raw[0] == REPORT_ID and len(raw) >= WIRE_SIZE:
+        payload = bytes(raw[1:WIRE_SIZE])
+    elif len(raw) >= PAYLOAD_SIZE:
+        payload = bytes(raw[:PAYLOAD_SIZE])
+    else:
+        return None
+    if checksum(payload[:15]) != payload[15]:
+        return None
+    return payload
+
+
+def decode_pair(value: int, check: int) -> int | None:
+    if ((value + check) & 0xFF) != CHECKSUM_TOTAL:
+        return None
+    return value & 0xFF
+
+
+def pack_pair(value: int) -> bytes:
+    v = value & 0xFF
+    return bytes((v, (CHECKSUM_TOTAL - v) & 0xFF))
+
+
+def decode_dpi_axis(byte: int, nibble: int, family: str) -> int:
+    if family == "ultra":
+        code = (((nibble >> 2) & 0x03) << 8) | (byte & 0xFF)
+        base = 10050 + code * 50 if (nibble & 2) else (code + 1) * 10
+        return base * 2 if (nibble & 1) else base
+    count = (byte & 0xFF) | (((nibble >> 2) & 0x03) << 8)
+    dpi = (count + 1) * 50
+    return dpi * 2 if (nibble & 1) else dpi
+
+
+def encode_dpi_axis(dpi: int, family: str) -> tuple[int, int]:
+    if family == "ultra":
+        val = dpi
+        doubled = 0
+        if val > 30000:
+            doubled = 1
+            val = round(val / 2)
+        if val <= 10000:
+            code = val // 10 - 1
+            return code & 0xFF, (((code >> 8) << 2) | doubled) & 0x0F
+        code = (val - 10050) // 50
+        return code & 0xFF, (((code >> 8) << 2) | 2 | doubled) & 0x0F
+    doubled = dpi > 30000
+    count = round(dpi / (100 if doubled else 50)) - 1
+    return count & 0xFF, ((((count >> 8) & 0x03) << 2) | (1 if doubled else 0)) & 0x0F
+
+
+def unpack_dpi_stage(data: bytes, family: str) -> int | None:
+    if len(data) < 4 or (sum(data[:4]) & 0xFF) != CHECKSUM_TOTAL:
+        return None
+    return decode_dpi_axis(data[0], data[2] & 0x0F, family)
+
+
+def pack_dpi_stage(dpi: int, family: str) -> bytes:
+    xb, xn = encode_dpi_axis(dpi, family)
+    yb, yn = encode_dpi_axis(dpi, family)
+    mode = ((yn & 0x0F) << 4) | (xn & 0x0F)
+    total = (xb + yb + mode) & 0xFF
+    return bytes((xb, yb, mode, (CHECKSUM_TOTAL - total) & 0xFF))
+
+
+def unpack_rgb(record: bytes) -> str | None:
+    if len(record) < 4 or (sum(record[:4]) & 0xFF) != CHECKSUM_TOTAL:
+        return None
+    return "#" + "".join(f"{b:02x}" for b in record[:3])
+
+
+def pack_rgb(color: str) -> bytes | None:
+    text = color.strip().lstrip("#")
+    if len(text) != 6:
+        return None
+    try:
+        rgb = bytes(int(text[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return None
+    return rgb + bytes(((CHECKSUM_TOTAL - sum(rgb)) & 0xFF,))
+
+
+def _is_v1_descriptor(desc: bytes) -> bool:
+    return bool(desc) and b"\x06\x02\xff\x09\x02" in desc and b"\x85\x08" in desc and b"\x95\x10" in desc
+
+
+def discover_devices() -> list[dict]:
+    found: list[dict] = []
+    root = Path("/sys/class/hidraw")
+    if not root.exists():
+        return found
+    for sysdev in sorted(root.iterdir()):
+        try:
+            uevent_text = (sysdev / "device" / "uevent").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        uevent = {}
+        for line in uevent_text.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                uevent[k] = v
+        hid_id = uevent.get("HID_ID", "").upper().split(":")
+        if len(hid_id) != 3:
+            continue
+        try:
+            vid = int(hid_id[1], 16)
+            pid = int(hid_id[2], 16)
+        except ValueError:
+            continue
+        if vid not in SUPPORTED_VIDS:
+            continue
+        try:
+            desc = (sysdev / "device" / "report_descriptor").read_bytes()
+        except OSError:
+            desc = b""
+        if not _is_v1_descriptor(desc):
+            continue
+        path = f"/dev/{sysdev.name}"
+        usb_name = uevent.get("HID_NAME", "ATK Mouse").strip()
+        is_receiver = pid in RECEIVER_CEILINGS or any(w in usb_name.lower() for w in ("dongle", "receiver"))
+        found.append({
+            "path": path,
+            "vid": vid,
+            "pid": pid,
+            "usb_name": usb_name,
+            "is_receiver": is_receiver,
+            "accessible": os.access(path, os.R_OK | os.W_OK),
+        })
+    # Prefer wired direct device over receiver if both are plugged in.
+    found.sort(key=lambda d: (d["is_receiver"], d["vid"], d["pid"], d["path"]))
+    return found
+
+
+class HidTransport:
+    def __init__(self, path: str, timeout: float = 0.5) -> None:
+        self.path = path
+        self.timeout = timeout
+        self.fd = -1
+        self.lock_fd = -1
+
+    def open(self) -> None:
+        if self.fd >= 0:
+            return
+        lock_path = f"/tmp/atk-a9-ctl-{os.path.basename(self.path)}.lock"
+        self.lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(self.lock_fd)
+                    self.lock_fd = -1
+                    raise ProtocolError("Device busy — another command is running")
+                time.sleep(0.02)
+        try:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_NONBLOCK)
+        except PermissionError as exc:
+            self.close()
+            raise PermissionDenied(f"No permission for {self.path}") from exc
+        except FileNotFoundError as exc:
+            self.close()
+            raise DeviceNotFound(f"{self.path} disappeared") from exc
+        except OSError as exc:
+            self.close()
+            raise ProtocolError(f"Could not open {self.path}: {exc}") from exc
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = -1
+        if self.lock_fd >= 0:
+            try:
+                fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self.lock_fd)
+            except OSError:
+                pass
+            self.lock_fd = -1
+
+    def __enter__(self) -> "HidTransport":
+        self.open()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def _write(self, payload: bytes) -> None:
+        report = bytes((REPORT_ID,)) + bytes(payload)
+        written = os.write(self.fd, report)
+        if written not in (len(report), len(payload)):
+            raise ProtocolError(f"Short HID write ({written} bytes)")
+
+    def _read_raw(self, timeout: float) -> bytes | None:
+        ready, _, _ = select.select([self.fd], [], [], max(0.0, timeout))
+        if not ready:
+            return None
+        try:
+            return os.read(self.fd, 65)
+        except BlockingIOError:
+            return None
+        except OSError as exc:
+            if exc.errno in (errno.ENODEV, errno.EIO):
+                raise DeviceNotFound("Mouse or receiver disconnected") from exc
+            raise ProtocolError(f"Read failed: {exc}") from exc
+
+    def drain(self, settle: float = 0.02) -> None:
+        deadline = time.monotonic() + settle
+        while time.monotonic() < deadline:
+            if self._read_raw(max(0.0, deadline - time.monotonic())) is None:
+                break
+
+    def exchange(self, payload: bytes, matcher, retries: int = 3) -> bytes:
+        for _ in range(max(1, retries)):
+            self.drain(0.005)
+            self._write(payload)
+            deadline = time.monotonic() + self.timeout
+            while time.monotonic() < deadline:
+                raw = self._read_raw(max(0.0, deadline - time.monotonic()))
+                if raw is None:
+                    break
+                reply = decode_report(raw)
+                if reply is not None and matcher(reply):
+                    return reply
+        raise ProtocolError("Mouse did not answer (asleep or out of range)")
+
+    def simple_cmd(self, cmd: int, retries: int = 3) -> bytes:
+        return self.exchange(build_frame(cmd), lambda r: r[0] == cmd and r[1] == 0, retries=retries)
+
+    def read_eeprom(self, addr: int, length: int) -> bytes:
+        hi, lo = (addr >> 8) & 0xFF, addr & 0xFF
+        reply = self.exchange(
+            build_read(addr, length),
+            lambda r: r[0] == CMD_READ_EEPROM and r[1] == 0 and r[2] == hi and r[3] == lo and r[4] >= length,
+        )
+        return bytes(reply[5:5 + length])
+
+    def write_eeprom(self, addr: int, data: bytes) -> None:
+        self.drain(0.005)
+        self._write(build_write(addr, data))
+        self.drain(0.03)
+
+    def read_identity(self) -> tuple[int, int]:
+        r = self.simple_cmd(CMD_CID_MID, retries=2)
+        if r[4] < 2:
+            raise ProtocolError("Short CID/MID reply")
+        return r[5], r[6]
+
+    def read_firmware(self) -> str:
+        try:
+            r = self.simple_cmd(CMD_VERSION, retries=1)
+        except ProtocolError:
+            return ""
+        if r[4] < 2:
+            return ""
+        return f"{r[5]:x}.{r[6]:02x}"
+
+    def read_battery(self) -> dict:
+        r = self.simple_cmd(CMD_BATTERY, retries=2)
+        pct = r[5] if r[5] <= 100 else None
+        charging = bool(r[6])
+        # Voltage sits at payload bytes 7..8 even when reply length byte [4] is 2.
+        mv = (r[7] << 8) | r[8]
+        voltage_mv = mv if 2500 <= mv <= 4500 else None
+        return {"percent": pct, "charging": charging, "voltage_mv": voltage_mv}
+
+    def read_receiver_online(self) -> bool | None:
+        try:
+            r = self.simple_cmd(CMD_RECEIVER_ONLINE, retries=1)
+        except ProtocolError:
+            return None
+        return r[5] == 1 if r[4] >= 1 else None
+
+    def read_profile(self) -> int | None:
+        try:
+            r = self.simple_cmd(CMD_CURRENT_PROFILE, retries=1)
+        except ProtocolError:
+            return None
+        return (r[5] + 1) if r[4] >= 1 and r[5] < 4 else None
+
+    def set_profile(self, profile: int) -> None:
+        frame = bytearray(build_frame(CMD_SET_PROFILE))
+        frame[4] = 1
+        frame[5] = profile - 1
+        frame[15] = 0
+        frame[15] = checksum(bytes(frame[:15]))
+        self.exchange(bytes(frame), lambda r: r[0] == CMD_SET_PROFILE and r[1] == 0, retries=2)
+
+    def commit(self) -> None:
+        current = self.read_profile()
+        if current is None:
+            return
+        other = 2 if current == 1 else 1
+        switched = False
+        try:
+            self.set_profile(other)
+            switched = True
+            time.sleep(0.16)
+            self.set_profile(current)
+            switched = False
+            time.sleep(0.18)
+        finally:
+            if switched:
+                try:
+                    self.set_profile(current)
+                except ProtocolError:
+                    pass
+
+
+def _model_info(cid: int | None, mid: int | None, dev: dict) -> dict:
+    if (cid, mid) in MODELS:
+        name, sensor, family, min_dpi, max_dpi, max_poll = MODELS[(cid, mid)]
+    else:
+        name, sensor, family, min_dpi, max_dpi, max_poll = (
+            "ATK Dragonfly A9", "PAW3395SE", "step50", 100, 18000, 1000
+        )
+    if dev["is_receiver"]:
+        ceiling = RECEIVER_CEILINGS.get(dev["pid"], max_poll)
+        max_poll = min(max_poll, ceiling) if max_poll else ceiling
+    supported_rates = [r for r in (125, 250, 500, 1000, 2000, 4000, 8000) if r <= max_poll]
+    return {
+        "name": name,
+        "sensor": sensor,
+        "family": family,
+        "min_dpi": min_dpi,
+        "max_dpi": max_dpi,
+        "step": 10 if family == "ultra" else 50,
+        "max_stages": 8,
+        "supported_rates": supported_rates,
+    }
+
+
+def _decode_button(rec: bytes) -> tuple[str, str, bool]:
+    if len(rec) < 4 or (sum(rec[:4]) & 0xFF) != CHECKSUM_TOTAL:
+        return "", "Unreadable", False
+    cls, v1, v2, _ = rec
+    for action_id, (acls, av1, av2, label) in BUTTON_ACTIONS.items():
+        if (cls, v1, v2) == (acls, av1, av2):
+            return action_id, label, True
+    return f"raw:{cls:02x}:{v1:02x}:{v2:02x}", f"Custom (0x{cls:02x}, 0x{v1:02x})", True
+
+
+def _pack_button(action_id: str) -> bytes:
+    if action_id not in BUTTON_ACTIONS:
+        raise ProtocolError(f"Unsupported button action '{action_id}'")
+    cls, v1, v2, _ = BUTTON_ACTIONS[action_id]
+    return bytes((cls, v1, v2, (CHECKSUM_TOTAL - ((cls + v1 + v2) & 0xFF)) & 0xFF))
+
+
+def _read_status_for_device(dev: dict) -> dict:
+    with HidTransport(dev["path"]) as tr:
+        online = tr.read_receiver_online() if dev["is_receiver"] else True
+        try:
+            cid, mid = tr.read_identity()
+        except ProtocolError:
+            # Receiver is plugged in, but mouse is asleep or powered off.
+            model = _model_info(None, None, dev)
+            return {
+                "connected": True,
+                "online": False,
+                "permission_denied": False,
+                "link": "wireless" if dev["is_receiver"] else "wired",
+                "device": {
+                    "vid": f"{dev['vid']:04x}",
+                    "pid": f"{dev['pid']:04x}",
+                    "usb_name": dev["usb_name"],
+                    "receiver_name": RECEIVER_NAMES.get(dev["pid"], dev["usb_name"]) if dev["is_receiver"] else "",
+                    "cid": None,
+                    "mid": None,
+                    "firmware": "",
+                    "model_name": model["name"],
+                    "sensor": model["sensor"],
+                },
+                "battery": {"percent": None, "charging": False, "voltage_mv": None},
+                "config": None,
+                "error": "Mouse is asleep or switched off — move it to wake",
+            }
+
+        model = _model_info(cid, mid, dev)
+        firmware = tr.read_firmware()
+        battery = tr.read_battery()
+
+        system = tr.read_eeprom(ADDR_SYSTEM, 10)
+        rate = POLLING_FROM_CODE.get(system[0], 1000)
+        stage_count = decode_pair(system[2], system[3]) or 4
+        stage_count = max(1, min(8, stage_count))
+        active_idx = decode_pair(system[4], system[5])
+        if active_idx is None:
+            active_idx = 0
+        active_idx = max(0, min(stage_count - 1, active_idx))
+
+        stages: list[int] = []
+        for idx in range(stage_count):
+            raw_stage = tr.read_eeprom(ADDR_DPI_BASE + idx * 4, 4)
+            dpi_val = unpack_dpi_stage(raw_stage, model["family"])
+            if dpi_val is None:
+                raise ProtocolError(f"DPI stage {idx + 1} checksum mismatch")
+            stages.append(dpi_val)
+
+        colors: list[str] = []
+        for idx in range(stage_count):
+            grp = tr.read_eeprom(ADDR_STAGE_COLOR_BASE + (idx // 2) * 8, 8)
+            c = unpack_rgb(grp[(idx % 2) * 4:(idx % 2) * 4 + 4])
+            colors.append(c or "#ffffff")
+
+        lod_raw = tr.read_eeprom(ADDR_LIFT_OFF, 2)
+        lod_code = decode_pair(lod_raw[0], lod_raw[1])
+        if lod_code not in LOD_BY_CODE:
+            lod_code = 1
+
+        adv = tr.read_eeprom(ADDR_ADVANCED, 10)
+        debounce = decode_pair(adv[0], adv[1])
+        motion_sync = bool(decode_pair(adv[2], adv[3]))
+        sleep_units = decode_pair(adv[4], adv[5])
+        sleep_seconds = (sleep_units * SLEEP_STEP_SECONDS) if sleep_units else 300
+        angle_snap = bool(decode_pair(adv[6], adv[7]))
+        ripple = bool(decode_pair(adv[8], adv[9]))
+
+        sensor_mode = None
+        try:
+            sm_raw = tr.read_eeprom(ADDR_SENSOR_MODE, 6)
+            if sm_raw[2] == 0x06 and sm_raw[3] == 0x4F:
+                sm_val = decode_pair(sm_raw[4], sm_raw[5])
+                if sm_val in (0, 1, 2):
+                    sensor_mode = sm_val
+        except ProtocolError:
+            pass
+
+        led_mode, led_brightness, led_speed = 0, 1, 1
+        try:
+            lr = tr.read_eeprom(ADDR_DPI_LIGHT, 8)
+            eff = 0 if lr[0:2] == b"\x00\x00" else decode_pair(lr[0], lr[1])
+            br_raw = 0 if lr[2:4] == b"\x00\x00" else decode_pair(lr[2], lr[3])
+            sp_raw = decode_pair(lr[4], lr[5])
+            en = 0 if lr[6:8] == b"\x00\x00" else decode_pair(lr[6], lr[7])
+            if eff is not None and en is not None:
+                led_mode = 0 if (eff == 0 or en == 0) else (2 if eff == 2 else 1)
+            if br_raw is not None:
+                led_brightness = 0 if br_raw <= 0x10 else (1 if br_raw <= 0x80 else 2)
+            if sp_raw is not None:
+                led_speed = 2 if sp_raw >= 5 else (1 if sp_raw >= 3 else 0)
+        except ProtocolError:
+            pass
+
+        buttons: list[dict] = []
+        for grp_idx, addr in enumerate(ADDR_BUTTON_BASE):
+            try:
+                raw_btn = tr.read_eeprom(addr, 8)
+            except ProtocolError:
+                raw_btn = b""
+            for slot in range(2):
+                btn_idx = grp_idx * 2 + slot
+                rec = raw_btn[slot * 4:(slot + 1) * 4] if len(raw_btn) >= 8 else b""
+                aid, alabel, ok = _decode_button(rec)
+                buttons.append({
+                    "id": btn_idx + 1,
+                    "name": BUTTON_NAMES[btn_idx],
+                    "action_id": aid,
+                    "action_label": alabel,
+                    "readable": ok,
+                })
+
+        profile = tr.read_profile()
+
+        return {
+            "connected": True,
+            "online": True if online is None else bool(online),
+            "permission_denied": False,
+            "link": "wireless" if dev["is_receiver"] else "wired",
+            "device": {
+                "vid": f"{dev['vid']:04x}",
+                "pid": f"{dev['pid']:04x}",
+                "usb_name": dev["usb_name"],
+                "receiver_name": RECEIVER_NAMES.get(dev["pid"], dev["usb_name"]) if dev["is_receiver"] else "",
+                "cid": cid,
+                "mid": mid,
+                "firmware": firmware,
+                "model_name": model["name"],
+                "sensor": model["sensor"],
+            },
+            "battery": battery,
+            "config": {
+                "rate": rate,
+                "supported_rates": model["supported_rates"],
+                "dpi": {
+                    "current": active_idx,
+                    "stages": stages,
+                    "colors": colors,
+                    "min": model["min_dpi"],
+                    "max": model["max_dpi"],
+                    "step": model["step"],
+                    "max_stages": model["max_stages"],
+                },
+                "lod_code": lod_code,
+                "lod_mm": LOD_BY_CODE.get(lod_code, 1.0),
+                "debounce_ms": debounce if debounce is not None else 4,
+                "sleep_seconds": sleep_seconds,
+                "motion_sync": motion_sync,
+                "ripple": ripple,
+                "angle_snap": angle_snap,
+                "sensor_mode": sensor_mode,
+                "led": {
+                    "mode": led_mode,
+                    "brightness": led_brightness,
+                    "speed": led_speed,
+                },
+                "profile": profile,
+                "buttons": buttons,
+            },
+            "error": "",
+        }
+
+
+def get_status() -> dict:
+    devs = discover_devices()
+    if not devs:
+        return {
+            "connected": False,
+            "online": False,
+            "permission_denied": False,
+            "link": "none",
+            "device": None,
+            "battery": {"percent": None, "charging": False, "voltage_mv": None},
+            "config": None,
+            "error": "No ATK mouse or receiver found",
+        }
+    perm_denied = False
+    last_err = ""
+    for dev in devs:
+        if not dev["accessible"]:
+            perm_denied = True
+            last_err = f"Permission denied for {dev['path']}"
+            continue
+        try:
+            return _read_status_for_device(dev)
+        except PermissionDenied as exc:
+            perm_denied = True
+            last_err = str(exc)
+        except ProtocolError as exc:
+            last_err = str(exc)
+    return {
+        "connected": False,
+        "online": False,
+        "permission_denied": perm_denied,
+        "link": "none",
+        "device": None,
+        "battery": {"percent": None, "charging": False, "voltage_mv": None},
+        "config": None,
+        "error": last_err or "Could not talk to mouse",
+    }
+
+
+def _open_active():
+    devs = discover_devices()
+    if not devs:
+        raise DeviceNotFound("No ATK mouse or receiver found")
+    last_err: Exception | None = None
+    for dev in devs:
+        if not dev["accessible"]:
+            last_err = PermissionDenied(f"Permission denied for {dev['path']}")
+            continue
+        tr = HidTransport(dev["path"])
+        try:
+            tr.open()
+            cid, mid = tr.read_identity()
+            model = _model_info(cid, mid, dev)
+            return tr, dev, model
+        except Exception as exc:
+            tr.close()
+            last_err = exc
+    raise last_err or DeviceNotFound("No accessible ATK mouse found")
+
+
+def _write_adv_pair(tr: HidTransport, offset: int, value: int, label: str) -> None:
+    block = bytearray(tr.read_eeprom(ADDR_ADVANCED, 10))
+    block[offset:offset + 2] = pack_pair(value)
+    tr.write_eeprom(ADDR_ADVANCED, bytes(block))
+    time.sleep(0.03)
+    after = tr.read_eeprom(ADDR_ADVANCED, 10)
+    if decode_pair(after[offset], after[offset + 1]) != value:
+        raise ProtocolError(f"Mouse did not keep {label}")
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="atk-a9-ctl", description="ATK Dragonfly A9 Linux configurator")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_status = sub.add_parser("status", help="Show mouse status")
+    p_status.add_argument("--json", action="store_true", help="Emit JSON")
+
+    p_dpi = sub.add_parser("dpi", help="DPI stage controls")
+    dpi_sub = p_dpi.add_subparsers(dest="dpi_cmd", required=True)
+    p_dpi_stage = dpi_sub.add_parser("stage", help="Switch active DPI stage (1..8)")
+    p_dpi_stage.add_argument("stage", type=int)
+    dpi_sub.add_parser("cycle", help="Cycle to next DPI stage")
+    p_dpi_set = dpi_sub.add_parser("set", help="Set DPI for a stage (1..8)")
+    p_dpi_set.add_argument("stage", type=int)
+    p_dpi_set.add_argument("value", type=int)
+    p_dpi_add = dpi_sub.add_parser("add", help="Add a DPI stage")
+    p_dpi_add.add_argument("value", type=int, nargs="?")
+    dpi_sub.add_parser("remove", help="Remove last DPI stage")
+    p_dpi_color = dpi_sub.add_parser("color", help="Set stage LED color (#rrggbb)")
+    p_dpi_color.add_argument("stage", type=int)
+    p_dpi_color.add_argument("color", type=str)
+
+    p_rate = sub.add_parser("rate", help="Set polling rate (Hz)")
+    p_rate.add_argument("hz", type=int)
+
+    p_lod = sub.add_parser("lod", help="Set lift-off distance (0.7, 1.0, 2.0)")
+    p_lod.add_argument("value", type=str)
+
+    p_debounce = sub.add_parser("debounce", help="Set click debounce (ms)")
+    p_debounce.add_argument("ms", type=int)
+
+    p_sleep = sub.add_parser("sleep", help="Set sleep timer (seconds)")
+    p_sleep.add_argument("seconds", type=int)
+
+    p_set = sub.add_parser("set", help="Toggle sensor flags")
+    p_set.add_argument("flag", choices=("motion-sync", "ripple", "angle-snap"))
+    p_set.add_argument("state", choices=("on", "off"))
+
+    p_sm = sub.add_parser("sensor-mode", help="Set sensor performance mode (0/basic, 1/competitive)")
+    p_sm.add_argument("mode", type=str)
+
+    p_led = sub.add_parser("led", help="Set DPI LED mode")
+    p_led.add_argument("mode", choices=("off", "steady", "breathing"))
+    p_led.add_argument("brightness", type=int, nargs="?", default=None)
+    p_led.add_argument("speed", type=int, nargs="?", default=None)
+
+    p_key = sub.add_parser("key", help="Remap button (1..6)")
+    p_key.add_argument("button", type=int)
+    p_key.add_argument("action", type=str)
+    p_key.add_argument("--force", action="store_true")
+
+    sub.add_parser("reset-buttons", help="Restore default button mappings")
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "status":
+        st = get_status()
+        if args.json:
+            print(json.dumps(st, ensure_ascii=False))
+        else:
+            if not st["connected"]:
+                print(st["error"])
+                return 1
+            dev = st["device"]
+            bat = st["battery"]
+            cfg = st["config"]
+            print(f"{dev['model_name']} ({dev['sensor']}) · {st['link']}")
+            if not st["online"] or not cfg:
+                print(st["error"])
+                return 0
+            print(f"Battery : {bat['percent']}%" + (" (charging)" if bat["charging"] else "") + (f" · {bat['voltage_mv']} mV" if bat["voltage_mv"] else ""))
+            print(f"DPI     : {cfg['dpi']['stages'][cfg['dpi']['current']]} (stage {cfg['dpi']['current'] + 1}/{len(cfg['dpi']['stages'])}: {cfg['dpi']['stages']})")
+            print(f"Polling : {cfg['rate']} Hz | LOD: {cfg['lod_mm']} mm | Debounce: {cfg['debounce_ms']} ms | Sleep: {cfg['sleep_seconds']} s")
+        return 0
+
+    try:
+        tr, _dev, model = _open_active()
+        with tr:
+            if args.cmd == "dpi":
+                system = tr.read_eeprom(ADDR_SYSTEM, 10)
+                count = max(1, min(8, decode_pair(system[2], system[3]) or 1))
+                active = max(0, min(count - 1, decode_pair(system[4], system[5]) or 0))
+                if args.dpi_cmd == "stage":
+                    idx = args.stage - 1
+                    if not 0 <= idx < count:
+                        raise ProtocolError(f"Stage must be 1..{count}")
+                    tr.write_eeprom(ADDR_SYSTEM + 4, pack_pair(idx))
+                    time.sleep(0.04)
+                    after = tr.read_eeprom(ADDR_SYSTEM, 10)
+                    if decode_pair(after[4], after[5]) != idx:
+                        raise ProtocolError("Mouse did not switch DPI stage")
+                    tr.commit()
+                elif args.dpi_cmd == "cycle":
+                    idx = (active + 1) % count
+                    tr.write_eeprom(ADDR_SYSTEM + 4, pack_pair(idx))
+                    time.sleep(0.04)
+                    tr.commit()
+                elif args.dpi_cmd == "set":
+                    idx = args.stage - 1
+                    if not 0 <= idx < count:
+                        raise ProtocolError(f"Stage must be 1..{count}")
+                    step = model["step"]
+                    dpi = max(model["min_dpi"], min(model["max_dpi"], round(args.value / step) * step))
+                    packed = pack_dpi_stage(dpi, model["family"])
+                    addr = ADDR_DPI_BASE + idx * 4
+                    tr.write_eeprom(addr, packed)
+                    time.sleep(0.03)
+                    confirmed = unpack_dpi_stage(tr.read_eeprom(addr, 4), model["family"])
+                    if confirmed != dpi:
+                        raise ProtocolError(f"Mouse kept {confirmed} DPI")
+                    tr.commit()
+                elif args.dpi_cmd == "add":
+                    if count >= 8:
+                        raise ProtocolError("Already at maximum 8 DPI stages")
+                    last_raw = tr.read_eeprom(ADDR_DPI_BASE + (count - 1) * 4, 4)
+                    last_dpi = unpack_dpi_stage(last_raw, model["family"]) or 800
+                    step = model["step"]
+                    default_next = min(model["max_dpi"], max(model["min_dpi"], round((last_dpi * 1.5) / step) * step))
+                    new_dpi = args.value if args.value is not None else default_next
+                    new_dpi = max(model["min_dpi"], min(model["max_dpi"], round(new_dpi / step) * step))
+                    addr = ADDR_DPI_BASE + count * 4
+                    tr.write_eeprom(addr, pack_dpi_stage(new_dpi, model["family"]))
+                    time.sleep(0.03)
+                    if unpack_dpi_stage(tr.read_eeprom(addr, 4), model["family"]) != new_dpi:
+                        raise ProtocolError("Mouse did not store new DPI stage")
+                    grp_addr = ADDR_STAGE_COLOR_BASE + (count // 2) * 8
+                    grp = bytearray(tr.read_eeprom(grp_addr, 8))
+                    palette = ("#ff0000", "#00ff00", "#0000ff", "#ff00ff", "#00ffff", "#ffff00", "#ff8000", "#ffffff")
+                    slot = (count % 2) * 4
+                    grp[slot:slot + 4] = pack_rgb(palette[count % len(palette)]) or b"\xff\xff\xff\x58"
+                    tr.write_eeprom(grp_addr, bytes(grp))
+                    time.sleep(0.03)
+                    tr.write_eeprom(ADDR_SYSTEM + 2, pack_pair(count + 1))
+                    time.sleep(0.04)
+                    if decode_pair(tr.read_eeprom(ADDR_SYSTEM, 10)[2], tr.read_eeprom(ADDR_SYSTEM, 10)[3]) != count + 1:
+                        raise ProtocolError("Mouse did not update stage count")
+                    tr.commit()
+                elif args.dpi_cmd == "remove":
+                    if count <= 1:
+                        raise ProtocolError("At least 1 DPI stage is required")
+                    new_count = count - 1
+                    new_active = min(active, new_count - 1)
+                    tr.write_eeprom(ADDR_SYSTEM + 2, pack_pair(new_count) + pack_pair(new_active))
+                    time.sleep(0.04)
+                    after = tr.read_eeprom(ADDR_SYSTEM, 10)
+                    if decode_pair(after[2], after[3]) != new_count:
+                        raise ProtocolError("Mouse did not update stage count")
+                    tr.commit()
+                elif args.dpi_cmd == "color":
+                    idx = args.stage - 1
+                    if not 0 <= idx < count:
+                        raise ProtocolError(f"Stage must be 1..{count}")
+                    packed_c = pack_rgb(args.color)
+                    if packed_c is None:
+                        raise ProtocolError("Color must be #rrggbb")
+                    grp_addr = ADDR_STAGE_COLOR_BASE + (idx // 2) * 8
+                    grp = bytearray(tr.read_eeprom(grp_addr, 8))
+                    slot = (idx % 2) * 4
+                    grp[slot:slot + 4] = packed_c
+                    tr.write_eeprom(grp_addr, bytes(grp))
+                    time.sleep(0.03)
+                    tr.commit()
+
+            elif args.cmd == "rate":
+                if args.hz not in model["supported_rates"]:
+                    raise ProtocolError(f"{args.hz} Hz not supported on this link")
+                code = POLLING_TO_CODE[args.hz]
+                tr.write_eeprom(ADDR_SYSTEM, pack_pair(code))
+                time.sleep(0.1)
+                after = tr.read_eeprom(ADDR_SYSTEM, 10)
+                if POLLING_FROM_CODE.get(after[0]) != args.hz:
+                    raise ProtocolError("Mouse did not keep polling rate")
+                tr.commit()
+
+            elif args.cmd == "lod":
+                code = CODE_BY_LOD.get(args.value.lower().replace("mm", "").strip())
+                if code is None:
+                    raise ProtocolError("LOD must be 0.7, 1.0, or 2.0")
+                tr.write_eeprom(ADDR_LIFT_OFF, pack_pair(code))
+                time.sleep(0.03)
+                after = tr.read_eeprom(ADDR_LIFT_OFF, 2)
+                if decode_pair(after[0], after[1]) != code:
+                    raise ProtocolError("Mouse did not keep lift-off distance")
+                tr.commit()
+
+            elif args.cmd == "debounce":
+                if args.ms not in DEBOUNCE_OPTIONS:
+                    raise ProtocolError(f"Debounce must be one of {DEBOUNCE_OPTIONS}")
+                _write_adv_pair(tr, 0, args.ms, "debounce")
+                tr.commit()
+
+            elif args.cmd == "sleep":
+                if args.seconds not in SLEEP_OPTIONS:
+                    raise ProtocolError(f"Sleep must be one of {SLEEP_OPTIONS}")
+                _write_adv_pair(tr, 4, round(args.seconds / SLEEP_STEP_SECONDS), "sleep timer")
+                tr.commit()
+
+            elif args.cmd == "set":
+                val = 1 if args.state == "on" else 0
+                offsets = {"motion-sync": 2, "angle-snap": 6, "ripple": 8}
+                _write_adv_pair(tr, offsets[args.flag], val, args.flag)
+                tr.commit()
+
+            elif args.cmd == "sensor-mode":
+                m_map = {"0": 0, "basic": 0, "1": 1, "competitive": 1, "performance": 1}
+                mode = m_map.get(args.mode.lower())
+                if mode is None:
+                    raise ProtocolError("Sensor mode must be basic (0) or competitive (1)")
+                row = bytearray(tr.read_eeprom(ADDR_SENSOR_MODE, 6))
+                if row[2] != 0x06 or row[3] != 0x4F:
+                    raise ProtocolError("Sensor performance mode is not exposed by this firmware")
+                row[4:6] = pack_pair(mode)
+                tr.write_eeprom(ADDR_SENSOR_MODE, bytes(row))
+                time.sleep(0.04)
+                after = tr.read_eeprom(ADDR_SENSOR_MODE, 6)
+                if decode_pair(after[4], after[5]) != mode:
+                    raise ProtocolError("Mouse did not keep sensor mode")
+                tr.commit()
+
+            elif args.cmd == "led":
+                block = bytearray(tr.read_eeprom(ADDR_DPI_LIGHT, 8))
+                eff = {"off": 0, "steady": 1, "breathing": 2}[args.mode]
+                en = 0 if eff == 0 else 1
+                block[0:2] = pack_pair(eff)
+                if args.brightness is not None:
+                    br = max(0, min(2, args.brightness))
+                    block[2:4] = pack_pair((0x10, 0x80, 0xFF)[br] if en else 0)
+                elif en == 0:
+                    block[2:4] = pack_pair(0)
+                elif (decode_pair(block[2], block[3]) or 0) == 0:
+                    block[2:4] = pack_pair(0x80)
+                if args.speed is not None:
+                    sp = max(0, min(2, args.speed))
+                    block[4:6] = pack_pair((1, 3, 5)[sp])
+                block[6:8] = pack_pair(en)
+                tr.write_eeprom(ADDR_DPI_LIGHT, bytes(block))
+                time.sleep(0.04)
+                tr.commit()
+
+            elif args.cmd == "key":
+                idx = args.button - 1
+                if not 0 <= idx < 6:
+                    raise ProtocolError("Button must be 1..6")
+                if not args.force and args.action != "left":
+                    current_actions = []
+                    for g_i, addr in enumerate(ADDR_BUTTON_BASE):
+                        raw_b = tr.read_eeprom(addr, 8)
+                        for s_i in range(2):
+                            aid, _, _ = _decode_button(raw_b[s_i * 4:(s_i + 1) * 4])
+                            current_actions.append(aid)
+                    if current_actions[idx] == "left" and sum(1 for i, a in enumerate(current_actions) if i != idx and a == "left") == 0:
+                        raise ProtocolError("Cannot remove the only Left click button without --force")
+                packed = _pack_button(args.action)
+                addr = ADDR_BUTTON_BASE[idx // 2] + (idx % 2) * 4
+                tr.write_eeprom(addr, packed)
+                time.sleep(0.04)
+                if tr.read_eeprom(addr, 4) != packed:
+                    raise ProtocolError("Mouse did not keep button mapping")
+                tr.commit()
+
+            elif args.cmd == "reset-buttons":
+                for idx, action in enumerate(DEFAULT_BUTTONS):
+                    packed = _pack_button(action)
+                    addr = ADDR_BUTTON_BASE[idx // 2] + (idx % 2) * 4
+                    tr.write_eeprom(addr, packed)
+                    time.sleep(0.03)
+                tr.commit()
+    except (ProtocolError, OSError) as exc:
+        print(f"atk-a9-ctl: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
