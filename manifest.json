@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "id": "local.atk-a9",
+  "id": "io.github.acid-hastam.atk-a9",
   "name": "ATK Dragonfly A9",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Acid-hastam",
   "license": "MIT",
-  "description": "Battery, DPI stages, polling rate, LOD, click debounce, sleep timer, sensor mode, lighting and button remapping for the ATK Dragonfly A9 mouse",
+  "description": "Battery, DPI stages, polling rate, LOD, click debounce, sleep timer, sensor mode, lighting, and button remapping for ATK Dragonfly A9 gaming mice",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "ATK Dragonfly A9",
-    "description": "ATK Dragonfly A9 mouse status, DPI, and settings",
+    "description": "ATK Dragonfly A9 mouse status, battery, DPI, and settings",
     "category": "Hardware",
     "defaultSection": "right",
     "allowMultiple": false

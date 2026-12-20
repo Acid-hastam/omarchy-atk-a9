@@ -255,7 +255,7 @@ def pack_rgb(color: str) -> bytes | None:
 
 
 def _is_v1_descriptor(desc: bytes) -> bool:
-    return bool(desc) and b"\x06\x02\xff\x09\x02" in desc and b"\x85\x08" in desc and b"\x95\x10" in desc
+    return bool(desc) and b"\x06\x02\xff" in desc and b"\x85\x08" in desc and b"\x95\x10" in desc
 
 
 def discover_devices() -> list[dict]:
@@ -315,8 +315,11 @@ class HidTransport:
     def open(self) -> None:
         if self.fd >= 0:
             return
-        lock_path = f"/tmp/atk-a9-ctl-{os.path.basename(self.path)}.lock"
-        self.lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+        runtime_base = os.environ.get("XDG_RUNTIME_DIR") or os.path.join(os.path.expanduser("~"), ".cache")
+        lock_dir = os.path.join(runtime_base, "atk-a9-ctl")
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        lock_path = os.path.join(lock_dir, f"{os.path.basename(self.path)}.lock")
+        self.lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         deadline = time.monotonic() + 1.0
         while True:
             try:
@@ -435,10 +438,10 @@ class HidTransport:
             return ""
         return f"{r[5]:x}.{r[6]:02x}"
 
-    def read_battery(self) -> dict:
+    def read_battery(self, wired: bool = False) -> dict:
         r = self.simple_cmd(CMD_BATTERY, retries=2)
         pct = r[5] if r[5] <= 100 else None
-        charging = bool(r[6])
+        charging = bool(r[6]) or (wired and pct is not None and pct < 100)
         # Voltage sits at payload bytes 7..8 even when reply length byte [4] is 2.
         mv = (r[7] << 8) | r[8]
         voltage_mv = mv if 2500 <= mv <= 4500 else None
@@ -558,7 +561,7 @@ def _read_status_for_device(dev: dict) -> dict:
 
         model = _model_info(cid, mid, dev)
         firmware = tr.read_firmware()
-        battery = tr.read_battery()
+        battery = tr.read_battery(wired=not dev["is_receiver"])
 
         system = tr.read_eeprom(ADDR_SYSTEM, 10)
         rate = POLLING_FROM_CODE.get(system[0], 1000)
@@ -712,7 +715,11 @@ def get_status() -> dict:
             last_err = f"Permission denied for {dev['path']}"
             continue
         try:
-            return _read_status_for_device(dev)
+            res = _read_status_for_device(dev)
+            if perm_denied and not res.get("online"):
+                res["permission_denied"] = True
+                res["error"] = last_err
+            return res
         except PermissionDenied as exc:
             perm_denied = True
             last_err = str(exc)

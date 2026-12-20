@@ -10,8 +10,8 @@ import "Model.js" as Model
 // Communicates with the mouse via bin/atk-a9-ctl over /dev/hidraw*.
 Panel {
   id: root
-  moduleName: "local.atk-a9"
-  ipcTarget: "local.atk-a9"
+  moduleName: "io.github.acid-hastam.atk-a9"
+  ipcTarget: "io.github.acid-hastam.atk-a9"
 
   readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/$/, "")
   readonly property string cliPath: pluginDir + "/bin/atk-a9-ctl"
@@ -40,7 +40,8 @@ Panel {
   readonly property var cfg: (status && status.config) ? status.config : null
   readonly property var dpiCfg: (cfg && cfg.dpi) ? cfg.dpi : null
 
-  readonly property bool showBattery: wireless && online && bat.percent !== null && bat.percent !== undefined && isFinite(Number(bat.percent))
+  readonly property bool showBattery: online && bat.percent !== null && bat.percent !== undefined && isFinite(Number(bat.percent))
+  readonly property bool isCharging: online && !!bat.charging
   readonly property real batteryFraction: showBattery ? Math.max(0, Math.min(1, Number(bat.percent) / 100)) : 0
 
   readonly property var stages: (dpiCfg && dpiCfg.stages) ? dpiCfg.stages : []
@@ -60,6 +61,7 @@ Panel {
     if (!connected) return name + " — " + strings.t("status.notConnected")
     if (!online) return name + " — " + strings.t("status.asleep")
     var parts = [name]
+    if (status.link === "wired") parts.push(strings.t("status.wired"))
     if (activeDpi > 0) parts.push(Commons.I18n.formatNumber(activeDpi) + " DPI")
     if (cfg && cfg.rate) parts.push(Commons.I18n.formatNumber(Number(cfg.rate)) + " Hz")
     if (showBattery) {
@@ -155,6 +157,12 @@ Panel {
 
   onOpenedChanged: if (opened) { error = ""; pendingArmed = ""; optimisticDpi = -1; refresh() }
 
+  // Refresh immediately when USB/HID input devices connect or disconnect.
+  Connections {
+    target: Commons.InputDevices
+    function onChanged() { root.refresh() }
+  }
+
   // Keep bar tooltip & battery synced; pause background polls while dragging or busy.
   Timer { interval: 60000; running: !root.busy; repeat: true; triggeredOnStart: true; onTriggered: root.refresh() }
   Timer { interval: 15000; running: root.opened && !root.busy; repeat: true; onTriggered: root.refresh() }
@@ -217,9 +225,9 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.online ? "󰍽" : "󰍾"
+    text: root.isCharging ? "󰂄" : (root.online ? "󰍽" : "󰍾")
     opacity: root.online ? 1.0 : 0.45
-    labelText: ""
+    labelText: (!vertical && root.isCharging && root.showBattery) ? Commons.I18n.formatNumber(Math.round(root.batteryFraction * 100)) + "%" : ""
     tooltipText: root.barTooltip
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
