@@ -53,22 +53,37 @@ omarchy restart shell
 
 ## Device Access (`udev` Rule)
 
-If Linux denies access to `/dev/hidraw*` (common in wired USB mode), you can either:
+If Linux denies access to `/dev/hidraw*`, you can either:
 
-1. Click **Grant device access** inside the panel (triggers a single `pkexec` prompt to install `udev/70-atk-a9.rules` to `/etc/udev/rules.d/70-atk-a9.rules` and reload `udev`), **or**
-2. Install the rule manually:
+1. Click **Grant device access** inside the panel (runs a single `pkexec` step that writes only the fixed, reviewed rule below — never reading a file from the plugin checkout — refuses to overwrite a differing pre-existing `/etc/udev/rules.d/70-atk-a9.rules`, and reloads only the matching `hidraw` control endpoints), **or**
+2. Install the rule manually (preserving any existing file at that path):
 
 ```bash
-sudo install -m 0644 udev/70-atk-a9.rules /etc/udev/rules.d/70-atk-a9.rules
+test ! -e /etc/udev/rules.d/70-atk-a9.rules && sudo install -m 0644 udev/70-atk-a9.rules /etc/udev/rules.d/70-atk-a9.rules
 sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=hidraw
+# Trigger only the matching control hidraw node(s) (or unplug and replug the receiver):
+for h in /sys/class/hidraw/hidraw*; do
+  iface=$(readlink -f "$h/device")
+  while [ "$iface" != "/" ] && [ ! -f "$iface/bInterfaceNumber" ]; do iface=$(dirname "$iface"); done
+  [ -f "$iface/bInterfaceNumber" ] && [ "$(cat "$iface/bInterfaceNumber")" = "01" ] || continue
+  dev=$(dirname "$iface")
+  [ "$(cat "$dev/idVendor" 2>/dev/null)" = "373b" ] || continue
+  case "$(cat "$dev/idProduct" 2>/dev/null)" in
+    10c9|1216|1085|11a9|11d9|11f4) sudo udevadm trigger --subsystem-match=hidraw --sysname-match="$(basename "$h")" ;;
+  esac
+done
 ```
 
-The rule only adds `TAG+="uaccess"` and `MODE="0660"` for vendor IDs `373b` and `3554` on the `hidraw` subsystem:
+The rule restricts access strictly to vendor `373b`, known receiver product IDs (`10c9`, `1216`, `1085`, `11a9`, `11d9`, `11f4`), and vendor control interface `01` — leaving keyboard/mouse input interfaces (`00`/`02`) and unrelated USB devices untouched:
 
 ```udev
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="373b", TAG+="uaccess", MODE="0660"
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3554", TAG+="uaccess", MODE="0660"
+# ATK Dragonfly A9 / compatible NearLink receivers — control interface (01) only
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="373b", ENV{ID_MODEL_ID}=="10c9", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess", MODE="0660"
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="373b", ENV{ID_MODEL_ID}=="1216", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess", MODE="0660"
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="373b", ENV{ID_MODEL_ID}=="1085", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess", MODE="0660"
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="373b", ENV{ID_MODEL_ID}=="11a9", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess", MODE="0660"
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="373b", ENV{ID_MODEL_ID}=="11d9", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess", MODE="0660"
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="373b", ENV{ID_MODEL_ID}=="11f4", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess", MODE="0660"
 ```
 
 ## Removal
@@ -82,7 +97,6 @@ To also remove the optional `udev` rule if you installed it:
 ```bash
 sudo rm -f /etc/udev/rules.d/70-atk-a9.rules
 sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=hidraw
 ```
 
 ## CLI Usage
@@ -127,7 +141,7 @@ No network access, no background daemons, and no sudoers modifications are used.
 
 ## Security & Permissions Notice
 
-Clicking **Grant device access** uses `pkexec` solely to copy `udev/70-atk-a9.rules` into `/etc/udev/rules.d/70-atk-a9.rules` and trigger `udevadm` for `hidraw`. If you prefer not to grant GUI elevation, install the rule manually using the commands above.
+Clicking **Grant device access** uses `pkexec` solely to write the fixed, inline `udev` rule content (scoped to vendor `373b`, the six listed receiver product IDs, and control interface `01`) into `/etc/udev/rules.d/70-atk-a9.rules` if no differing file already exists there, reload rules, and trigger only matching `hidraw` nodes. It never reads or executes files from the plugin checkout. If you prefer not to grant GUI elevation, install the rule manually using the commands above.
 
 ## License
 

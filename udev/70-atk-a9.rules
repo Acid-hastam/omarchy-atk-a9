@@ -1,3 +1,7 @@
-# ATK Dragonfly A9 / COMPX mice & NearLink receivers
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="373b", TAG+="uaccess", MODE="0660"
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3554", TAG+="uaccess", MODE="0660"
+# ATK Dragonfly A9 / compatible NearLink receivers — control interface (01) only
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="373b", ENV{ID_MODEL_ID}=="10c9", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess", MODE="0660"
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="373b", ENV{ID_MODEL_ID}=="1216", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess", MODE="0660"
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="373b", ENV{ID_MODEL_ID}=="1085", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess", MODE="0660"
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="373b", ENV{ID_MODEL_ID}=="11a9", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess", MODE="0660"
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="373b", ENV{ID_MODEL_ID}=="11d9", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess", MODE="0660"
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="373b", ENV{ID_MODEL_ID}=="11f4", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess", MODE="0660"

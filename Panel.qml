@@ -201,9 +201,43 @@ Panel {
 
   Process {
     id: grantProc
-    command: ["pkexec", "sh", "-c",
-      "install -m 0644 \"$1\" /etc/udev/rules.d/70-atk-a9.rules && udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw",
-      "sh", root.pluginDir + "/udev/70-atk-a9.rules"]
+    // Installs only the fixed, reviewed rule content below (never reading from
+    // the user-writable plugin checkout), refuses to overwrite a differing
+    // pre-existing rule, and triggers only matching control hidraw nodes.
+    command: ["pkexec", "sh", "-eu", "-c",
+      "TARGET=/etc/udev/rules.d/70-atk-a9.rules\n" +
+      "TMP=$(mktemp /etc/udev/rules.d/.70-atk-a9.rules.XXXXXX)\n" +
+      "trap 'rm -f \"$TMP\"' EXIT\n" +
+      "cat > \"$TMP\" <<'EOF'\n" +
+      "# ATK Dragonfly A9 / compatible NearLink receivers — control interface (01) only\n" +
+      "SUBSYSTEM==\"hidraw\", ENV{ID_VENDOR_ID}==\"373b\", ENV{ID_MODEL_ID}==\"10c9\", ENV{ID_USB_INTERFACE_NUM}==\"01\", TAG+=\"uaccess\", MODE=\"0660\"\n" +
+      "SUBSYSTEM==\"hidraw\", ENV{ID_VENDOR_ID}==\"373b\", ENV{ID_MODEL_ID}==\"1216\", ENV{ID_USB_INTERFACE_NUM}==\"01\", TAG+=\"uaccess\", MODE=\"0660\"\n" +
+      "SUBSYSTEM==\"hidraw\", ENV{ID_VENDOR_ID}==\"373b\", ENV{ID_MODEL_ID}==\"1085\", ENV{ID_USB_INTERFACE_NUM}==\"01\", TAG+=\"uaccess\", MODE=\"0660\"\n" +
+      "SUBSYSTEM==\"hidraw\", ENV{ID_VENDOR_ID}==\"373b\", ENV{ID_MODEL_ID}==\"11a9\", ENV{ID_USB_INTERFACE_NUM}==\"01\", TAG+=\"uaccess\", MODE=\"0660\"\n" +
+      "SUBSYSTEM==\"hidraw\", ENV{ID_VENDOR_ID}==\"373b\", ENV{ID_MODEL_ID}==\"11d9\", ENV{ID_USB_INTERFACE_NUM}==\"01\", TAG+=\"uaccess\", MODE=\"0660\"\n" +
+      "SUBSYSTEM==\"hidraw\", ENV{ID_VENDOR_ID}==\"373b\", ENV{ID_MODEL_ID}==\"11f4\", ENV{ID_USB_INTERFACE_NUM}==\"01\", TAG+=\"uaccess\", MODE=\"0660\"\n" +
+      "EOF\n" +
+      "chmod 0644 \"$TMP\"\n" +
+      "if [ -e \"$TARGET\" ]; then\n" +
+      "  if ! cmp -s \"$TARGET\" \"$TMP\"; then\n" +
+      "    echo \"Existing $TARGET differs; refusing to overwrite.\" >&2\n" +
+      "    exit 1\n" +
+      "  fi\n" +
+      "else\n" +
+      "  mv \"$TMP\" \"$TARGET\"\n" +
+      "fi\n" +
+      "udevadm control --reload-rules\n" +
+      "for h in /sys/class/hidraw/hidraw*; do\n" +
+      "  [ -e \"$h/device/uevent\" ] || continue\n" +
+      "  iface=$(readlink -f \"$h/device\")\n" +
+      "  while [ \"$iface\" != \"/\" ] && [ ! -f \"$iface/bInterfaceNumber\" ]; do iface=$(dirname \"$iface\"); done\n" +
+      "  [ -f \"$iface/bInterfaceNumber\" ] || continue\n" +
+      "  [ \"$(cat \"$iface/bInterfaceNumber\")\" = \"01\" ] || continue\n" +
+      "  dev=$(dirname \"$iface\")\n" +
+      "  [ \"$(cat \"$dev/idVendor\" 2>/dev/null)\" = \"373b\" ] || continue\n" +
+      "  pid=$(cat \"$dev/idProduct\" 2>/dev/null)\n" +
+      "  case \"$pid\" in 10c9|1216|1085|11a9|11d9|11f4) udevadm trigger --subsystem-match=hidraw --sysname-match=\"$(basename \"$h\")\" ;; esac\n" +
+      "done"]
     stderr: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
