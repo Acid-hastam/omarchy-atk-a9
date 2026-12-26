@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import select
@@ -17,7 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 REPORT_ID = 0x08
 PAYLOAD_SIZE = 16
@@ -292,8 +293,12 @@ def discover_devices() -> list[dict]:
         path = f"/dev/{sysdev.name}"
         usb_name = uevent.get("HID_NAME", "ATK Mouse").strip()
         is_receiver = pid in RECEIVER_CEILINGS or any(w in usb_name.lower() for w in ("dongle", "receiver"))
+        instance_id = _device_instance_id(path)
+        if not instance_id:
+            continue
         found.append({
             "path": path,
+            "instance_id": instance_id,
             "vid": vid,
             "pid": pid,
             "usb_name": usb_name,
@@ -567,6 +572,7 @@ def _read_status_for_device(dev: dict) -> dict:
                 "link": "wireless" if dev["is_receiver"] else "wired",
                 "device": {
                     "path": dev["path"],
+                    "instance_id": dev["instance_id"],
                     "vid": f"{dev['vid']:04x}",
                     "pid": f"{dev['pid']:04x}",
                     "usb_name": dev["usb_name"],
@@ -599,6 +605,7 @@ def _read_status_for_device(dev: dict) -> dict:
                 "link": "wireless" if dev["is_receiver"] else "wired",
                 "device": {
                     "path": dev["path"],
+                    "instance_id": dev["instance_id"],
                     "vid": f"{dev['vid']:04x}",
                     "pid": f"{dev['pid']:04x}",
                     "usb_name": dev["usb_name"],
@@ -708,6 +715,7 @@ def _read_status_for_device(dev: dict) -> dict:
             "link": "wireless" if dev["is_receiver"] else "wired",
             "device": {
                 "path": dev["path"],
+                "instance_id": dev["instance_id"],
                 "vid": f"{dev['vid']:04x}",
                 "pid": f"{dev['pid']:04x}",
                 "usb_name": dev["usb_name"],
@@ -801,6 +809,53 @@ def get_status() -> dict:
     }
 
 
+def _usb_bus_dev(sys_dev: Path) -> tuple[str, str]:
+    cur = sys_dev.resolve()
+    while str(cur) != "/":
+        bus = cur / "busnum"
+        devn = cur / "devnum"
+        if bus.is_file() and devn.is_file():
+            try:
+                return (
+                    bus.read_text(encoding="utf-8", errors="replace").strip(),
+                    devn.read_text(encoding="utf-8", errors="replace").strip(),
+                )
+            except OSError:
+                return "", ""
+        cur = cur.parent
+    return "", ""
+
+
+def _device_instance_id(path: str, fstat_res: os.stat_result | None = None) -> str | None:
+    name = os.path.basename(path)
+    sys_hidraw = Path("/sys/class/hidraw") / name / "device"
+    try:
+        sys_real = str(sys_hidraw.resolve(strict=True))
+    except OSError:
+        return None
+    try:
+        uevent_text = (sys_hidraw / "uevent").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    hid_phys = ""
+    hid_id = ""
+    for line in uevent_text.splitlines():
+        if line.startswith("HID_PHYS="):
+            hid_phys = line.split("=", 1)[1].strip()
+        elif line.startswith("HID_ID="):
+            hid_id = line.split("=", 1)[1].strip().upper()
+    busnum, devnum = _usb_bus_dev(Path(sys_real))
+    try:
+        st = fstat_res if fstat_res is not None else os.stat(path)
+    except OSError:
+        return None
+    # Bind to the kernel HID instance path, USB bus/devnum, physical port, and
+    # devtmpfs node metadata so replacement by an identical model on the same
+    # /dev/hidrawN node always produces a different instance_id.
+    material = f"{sys_real}|{hid_id}|{hid_phys}|{busnum}:{devnum}|{st.st_rdev}|{st.st_ino}|{st.st_ctime_ns}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
 def _read_hidraw_vid_pid(path: str) -> tuple[int, int] | None:
     uevent_path = Path("/sys/class/hidraw") / os.path.basename(path) / "device" / "uevent"
     try:
@@ -850,10 +905,12 @@ def _open_active(target: dict | None = None):
             candidates = [d for d in candidates if d["vid"] == target["vid"]]
         if target["pid"] is not None:
             candidates = [d for d in candidates if d["pid"] == target["pid"]]
+        if target["instance_id"] is not None:
+            candidates = [d for d in candidates if d["instance_id"] == target["instance_id"]]
         if not candidates:
-            raise DeviceNotFound("Selected mouse disappeared or changed — refresh before writing")
+            raise DeviceNotFound("Selected mouse disappeared or was replaced — refresh before writing")
         if len(candidates) > 1:
-            raise ProtocolError("Multiple matching mice found — specify --path to target one")
+            raise ProtocolError("Multiple matching mice found — specify --path and --instance to target one")
         dev = candidates[0]
         if not dev["accessible"]:
             raise PermissionDenied(f"Permission denied for {dev['path']}")
@@ -861,10 +918,13 @@ def _open_active(target: dict | None = None):
         tr = HidTransport(dev["path"])
         try:
             tr.open()
-            # Re-check sysfs VID/PID while holding the open hidraw fd.
+            # Re-check sysfs VID/PID and device instance while holding the open hidraw fd.
             live_ids = _read_hidraw_vid_pid(dev["path"])
             if live_ids is None or live_ids != (dev["vid"], dev["pid"]):
                 raise DeviceNotFound("Selected mouse changed during open — refresh before writing")
+            live_instance = _device_instance_id(dev["path"], os.fstat(tr.fd))
+            if live_instance is None or live_instance != dev["instance_id"]:
+                raise DeviceNotFound("Selected mouse was replaced during open — refresh before writing")
             cid, mid = tr.read_identity()
             if (target["cid"] is not None and cid != target["cid"]) or (target["mid"] is not None and mid != target["mid"]):
                 raise ProtocolError("Selected mouse changed identity — refresh before writing")
@@ -882,7 +942,7 @@ def _open_active(target: dict | None = None):
     if not accessible:
         raise PermissionDenied(f"Permission denied for {devs[0]['path']}")
     if len(accessible) > 1:
-        raise ProtocolError("Multiple ATK devices detected — pass --path/--vid/--pid/--cid/--mid/--layout")
+        raise ProtocolError("Multiple ATK devices detected — pass --path/--instance/--vid/--pid/--cid/--mid/--layout")
     dev = accessible[0]
     tr = HidTransport(dev["path"])
     try:
@@ -890,6 +950,9 @@ def _open_active(target: dict | None = None):
         live_ids = _read_hidraw_vid_pid(dev["path"])
         if live_ids is None or live_ids != (dev["vid"], dev["pid"]):
             raise DeviceNotFound("Device changed during open — retry")
+        live_instance = _device_instance_id(dev["path"], os.fstat(tr.fd))
+        if live_instance is None or live_instance != dev["instance_id"]:
+            raise DeviceNotFound("Device was replaced during open — retry")
         cid, mid = tr.read_identity()
         model = _model_info(cid, mid, dev)
         if not model["recognized"] or not model["writable"] or model["family"] not in ("ultra", "step50"):
@@ -913,6 +976,7 @@ def _write_adv_pair(tr: HidTransport, offset: int, value: int, label: str) -> No
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="atk-a9-ctl", description="ATK Dragonfly A9 Linux configurator")
     parser.add_argument("--path", type=str, default=None, help="Bind write to exact /dev/hidrawN node")
+    parser.add_argument("--instance", type=str, default=None, help="Bind write to exact kernel device instance_id")
     parser.add_argument("--vid", type=str, default=None, help="Expected USB vendor ID (hex)")
     parser.add_argument("--pid", type=str, default=None, help="Expected USB product ID (hex)")
     parser.add_argument("--cid", type=int, default=None, help="Expected controller CID")
@@ -994,13 +1058,14 @@ def main(argv: list[str]) -> int:
         return 0
 
     try:
-        has_binding = any(v is not None for v in (args.path, args.vid, args.pid, args.cid, args.mid, args.layout))
+        has_binding = any(v is not None for v in (args.path, args.instance, args.vid, args.pid, args.cid, args.mid, args.layout))
         target = None
         if has_binding:
-            if any(v is None for v in (args.path, args.vid, args.pid, args.cid, args.mid, args.layout)):
-                raise ProtocolError("Incomplete device binding — specify all of --path, --vid, --pid, --cid, --mid, and --layout")
+            if any(v is None for v in (args.path, args.instance, args.vid, args.pid, args.cid, args.mid, args.layout)):
+                raise ProtocolError("Incomplete device binding — specify all of --path, --instance, --vid, --pid, --cid, --mid, and --layout")
             target = {
                 "path": args.path,
+                "instance_id": args.instance.strip().lower(),
                 "vid": _parse_hex_id(args.vid, "VID"),
                 "pid": _parse_hex_id(args.pid, "PID"),
                 "cid": args.cid,

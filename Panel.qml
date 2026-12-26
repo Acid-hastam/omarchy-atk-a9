@@ -30,6 +30,8 @@ Panel {
   property string activeTab: "settings"
   property int optimisticDpi: -1
   property bool preserveActionError: false
+  property bool selectionStale: false
+  property string selectedInstanceId: ""
   property var queuedAction: null
 
   readonly property bool connected: !!(status && status.connected)
@@ -41,7 +43,7 @@ Panel {
   readonly property var cfg: (status && status.config) ? status.config : null
   readonly property var dpiCfg: (cfg && cfg.dpi) ? cfg.dpi : null
   readonly property bool recognized: !!(online && dev && dev.recognized === true)
-  readonly property bool writable: !!(online && status && status.writable === true && dev && dev.writable === true && dev.path && dev.vid && dev.pid && dev.cid !== null && dev.cid !== undefined && dev.mid !== null && dev.mid !== undefined && dev.protocol_layout)
+  readonly property bool writable: !!(online && !selectionStale && status && status.writable === true && dev && dev.writable === true && dev.path && dev.instance_id && dev.vid && dev.pid && dev.cid !== null && dev.cid !== undefined && dev.mid !== null && dev.mid !== undefined && dev.protocol_layout)
 
   readonly property bool showBattery: online && bat.percent !== null && bat.percent !== undefined && isFinite(Number(bat.percent))
   readonly property bool isCharging: online && !!bat.charging
@@ -101,10 +103,21 @@ Panel {
     if (!statusProc.running && !actionProc.running) statusProc.running = true
   }
 
+  function explicitRefresh() {
+    queuedAction = null
+    optimisticDpi = -1
+    selectionStale = false
+    selectedInstanceId = ""
+    preserveActionError = false
+    error = ""
+    refresh()
+  }
+
   function targetArgs() {
     if (!root.writable) return null
     return [
       "--path", String(dev.path),
+      "--instance", String(dev.instance_id),
       "--vid", String(dev.vid),
       "--pid", String(dev.pid),
       "--cid", String(dev.cid),
@@ -124,12 +137,34 @@ Panel {
   function updateStatus(raw) {
     var next = Model.parseStatus(raw)
     if (!next) return
+    var nextId = (next.connected && next.online !== false && next.device && next.device.instance_id)
+      ? String(next.device.instance_id) : ""
+    var prevId = root.selectedInstanceId
+
+    // If the previously selected device instance disappeared or was replaced
+    // (even by an identical model on the same hidraw node), invalidate any
+    // queued writes and require an explicit refresh/re-selection before writing.
+    if (prevId !== "" && nextId !== prevId) {
+      queuedAction = null
+      optimisticDpi = -1
+      if (nextId !== "") {
+        selectionStale = true
+        preserveActionError = true
+        error = strings.t("hint.deviceChanged")
+      } else {
+        selectedInstanceId = ""
+        selectionStale = false
+      }
+    } else if (prevId === "" && nextId !== "" && !selectionStale) {
+      selectedInstanceId = nextId
+    }
+
     status = next
     optimisticDpi = -1
-    if (next.error && next.connected && next.online) {
+    if (next.error && next.connected && next.online && !selectionStale) {
       error = Model.sanitizeText(next.error)
       preserveActionError = false
-    } else if (!preserveActionError) {
+    } else if (!preserveActionError && !selectionStale) {
       error = ""
     }
   }
@@ -192,12 +227,16 @@ Panel {
 
   Timer { id: disarm; interval: 4000; onTriggered: root.pendingArmed = "" }
 
-  onOpenedChanged: if (opened) { error = ""; preserveActionError = false; pendingArmed = ""; optimisticDpi = -1; queuedAction = null; refresh() }
+  onOpenedChanged: if (opened) { error = ""; preserveActionError = false; selectionStale = false; selectedInstanceId = ""; pendingArmed = ""; optimisticDpi = -1; queuedAction = null; refresh() }
 
-  // Refresh immediately when USB/HID input devices connect or disconnect.
+  // Cancel queued writes and refresh immediately on USB/HID hotplug.
   Connections {
     target: Commons.InputDevices
-    function onChanged() { root.refresh() }
+    function onChanged() {
+      root.queuedAction = null
+      root.optimisticDpi = -1
+      root.refresh()
+    }
   }
 
   // Keep bar tooltip & battery synced; pause background polls while dragging or busy.
@@ -229,9 +268,10 @@ Panel {
     onExited: function(code, exitStatus) {
       var ok = (code === 0 && exitStatus === 0)
       if (!ok) {
-        // Drop queued writes and immediately re-probe if the device disappeared or changed.
+        // Drop queued writes, lock target until explicit refresh, and re-probe.
         root.queuedAction = null
         root.optimisticDpi = -1
+        root.selectionStale = true
         root.preserveActionError = true
         root.busy = false
         root.refresh()
@@ -938,7 +978,7 @@ Panel {
             fontFamily: root.fontFamily
             bordered: true
             enabled: !root.busy
-            onClicked: root.refresh()
+            onClicked: root.explicitRefresh()
           }
 
           Button {
