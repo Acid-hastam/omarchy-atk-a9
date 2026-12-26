@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 REPORT_ID = 0x08
 PAYLOAD_SIZE = 16
@@ -491,25 +491,45 @@ class HidTransport:
 
 
 def _model_info(cid: int | None, mid: int | None, dev: dict) -> dict:
-    if (cid, mid) in MODELS:
+    if cid is not None and mid is not None and (cid, mid) in MODELS:
         name, sensor, family, min_dpi, max_dpi, max_poll = MODELS[(cid, mid)]
+        recognized = True
+        protocol_layout: str | None = family
+        if dev["is_receiver"]:
+            ceiling = RECEIVER_CEILINGS.get(dev["pid"], max_poll)
+            max_poll = min(max_poll, ceiling) if max_poll else ceiling
+        supported_rates = [r for r in (125, 250, 500, 1000, 2000, 4000, 8000) if r <= max_poll]
+        return {
+            "name": name,
+            "sensor": sensor,
+            "family": family,
+            "protocol_layout": protocol_layout,
+            "recognized": recognized,
+            "writable": True,
+            "min_dpi": min_dpi,
+            "max_dpi": max_dpi,
+            "step": 10 if family == "ultra" else 50,
+            "max_stages": 8,
+            "supported_rates": supported_rates,
+        }
+    if cid is None or mid is None:
+        name = "ATK Dragonfly A9"
+        sensor = ""
     else:
-        name, sensor, family, min_dpi, max_dpi, max_poll = (
-            "ATK Dragonfly A9", "PAW3395SE", "step50", 100, 18000, 1000
-        )
-    if dev["is_receiver"]:
-        ceiling = RECEIVER_CEILINGS.get(dev["pid"], max_poll)
-        max_poll = min(max_poll, ceiling) if max_poll else ceiling
-    supported_rates = [r for r in (125, 250, 500, 1000, 2000, 4000, 8000) if r <= max_poll]
+        name = f"Unknown ATK/COMPX Mouse (CID {cid}, MID {mid})"
+        sensor = "Unknown"
     return {
         "name": name,
         "sensor": sensor,
-        "family": family,
-        "min_dpi": min_dpi,
-        "max_dpi": max_dpi,
-        "step": 10 if family == "ultra" else 50,
-        "max_stages": 8,
-        "supported_rates": supported_rates,
+        "family": None,
+        "protocol_layout": None,
+        "recognized": False,
+        "writable": False,
+        "min_dpi": None,
+        "max_dpi": None,
+        "step": None,
+        "max_stages": 0,
+        "supported_rates": [],
     }
 
 
@@ -541,9 +561,12 @@ def _read_status_for_device(dev: dict) -> dict:
             return {
                 "connected": True,
                 "online": False,
+                "writable": False,
+                "read_only": True,
                 "permission_denied": False,
                 "link": "wireless" if dev["is_receiver"] else "wired",
                 "device": {
+                    "path": dev["path"],
                     "vid": f"{dev['vid']:04x}",
                     "pid": f"{dev['pid']:04x}",
                     "usb_name": dev["usb_name"],
@@ -553,6 +576,9 @@ def _read_status_for_device(dev: dict) -> dict:
                     "firmware": "",
                     "model_name": model["name"],
                     "sensor": model["sensor"],
+                    "recognized": False,
+                    "writable": False,
+                    "protocol_layout": None,
                 },
                 "battery": {"percent": None, "charging": False, "voltage_mv": None},
                 "config": None,
@@ -562,6 +588,34 @@ def _read_status_for_device(dev: dict) -> dict:
         model = _model_info(cid, mid, dev)
         firmware = tr.read_firmware()
         battery = tr.read_battery(wired=not dev["is_receiver"])
+
+        if not model["recognized"] or not model["writable"] or model["family"] not in ("ultra", "step50"):
+            return {
+                "connected": True,
+                "online": True if online is None else bool(online),
+                "writable": False,
+                "read_only": True,
+                "permission_denied": False,
+                "link": "wireless" if dev["is_receiver"] else "wired",
+                "device": {
+                    "path": dev["path"],
+                    "vid": f"{dev['vid']:04x}",
+                    "pid": f"{dev['pid']:04x}",
+                    "usb_name": dev["usb_name"],
+                    "receiver_name": RECEIVER_NAMES.get(dev["pid"], dev["usb_name"]) if dev["is_receiver"] else "",
+                    "cid": cid,
+                    "mid": mid,
+                    "firmware": firmware,
+                    "model_name": model["name"],
+                    "sensor": model["sensor"],
+                    "recognized": False,
+                    "writable": False,
+                    "protocol_layout": None,
+                },
+                "battery": battery,
+                "config": None,
+                "error": f"Unrecognized controller identity (CID {cid}, MID {mid}) — read-only mode",
+            }
 
         system = tr.read_eeprom(ADDR_SYSTEM, 10)
         rate = POLLING_FROM_CODE.get(system[0], 1000)
@@ -648,9 +702,12 @@ def _read_status_for_device(dev: dict) -> dict:
         return {
             "connected": True,
             "online": True if online is None else bool(online),
+            "writable": True,
+            "read_only": False,
             "permission_denied": False,
             "link": "wireless" if dev["is_receiver"] else "wired",
             "device": {
+                "path": dev["path"],
                 "vid": f"{dev['vid']:04x}",
                 "pid": f"{dev['pid']:04x}",
                 "usb_name": dev["usb_name"],
@@ -660,6 +717,9 @@ def _read_status_for_device(dev: dict) -> dict:
                 "firmware": firmware,
                 "model_name": model["name"],
                 "sensor": model["sensor"],
+                "recognized": True,
+                "writable": True,
+                "protocol_layout": model["protocol_layout"],
             },
             "battery": battery,
             "config": {
@@ -700,6 +760,8 @@ def get_status() -> dict:
         return {
             "connected": False,
             "online": False,
+            "writable": False,
+            "read_only": True,
             "permission_denied": False,
             "link": "none",
             "device": None,
@@ -728,6 +790,8 @@ def get_status() -> dict:
     return {
         "connected": False,
         "online": False,
+        "writable": False,
+        "read_only": True,
         "permission_denied": perm_denied,
         "link": "none",
         "device": None,
@@ -737,25 +801,103 @@ def get_status() -> dict:
     }
 
 
-def _open_active():
+def _read_hidraw_vid_pid(path: str) -> tuple[int, int] | None:
+    uevent_path = Path("/sys/class/hidraw") / os.path.basename(path) / "device" / "uevent"
+    try:
+        uevent_text = uevent_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in uevent_text.splitlines():
+        if line.startswith("HID_ID="):
+            parts = line.split("=", 1)[1].upper().split(":")
+            if len(parts) == 3:
+                try:
+                    return int(parts[1], 16), int(parts[2], 16)
+                except ValueError:
+                    return None
+    return None
+
+
+def _parse_hex_id(raw: str | None, label: str) -> int | None:
+    if raw is None:
+        return None
+    text = raw.strip().lower()
+    if text.startswith("0x"):
+        text = text[2:]
+    try:
+        val = int(text, 16)
+    except ValueError as exc:
+        raise ProtocolError(f"Invalid {label} '{raw}' — expected hex value") from exc
+    if not 0 <= val <= 0xFFFF:
+        raise ProtocolError(f"Invalid {label} '{raw}' — out of range")
+    return val
+
+
+def _open_active(target: dict | None = None):
     devs = discover_devices()
     if not devs:
         raise DeviceNotFound("No ATK mouse or receiver found")
-    last_err: Exception | None = None
-    for dev in devs:
+
+    if target is not None:
+        if target["path"] is not None:
+            candidates = [d for d in devs if d["path"] == target["path"]]
+            if not candidates:
+                raise DeviceNotFound("Selected mouse disappeared — refresh before writing")
+        else:
+            candidates = devs
+
+        if target["vid"] is not None:
+            candidates = [d for d in candidates if d["vid"] == target["vid"]]
+        if target["pid"] is not None:
+            candidates = [d for d in candidates if d["pid"] == target["pid"]]
+        if not candidates:
+            raise DeviceNotFound("Selected mouse disappeared or changed — refresh before writing")
+        if len(candidates) > 1:
+            raise ProtocolError("Multiple matching mice found — specify --path to target one")
+        dev = candidates[0]
         if not dev["accessible"]:
-            last_err = PermissionDenied(f"Permission denied for {dev['path']}")
-            continue
+            raise PermissionDenied(f"Permission denied for {dev['path']}")
+
         tr = HidTransport(dev["path"])
         try:
             tr.open()
+            # Re-check sysfs VID/PID while holding the open hidraw fd.
+            live_ids = _read_hidraw_vid_pid(dev["path"])
+            if live_ids is None or live_ids != (dev["vid"], dev["pid"]):
+                raise DeviceNotFound("Selected mouse changed during open — refresh before writing")
             cid, mid = tr.read_identity()
+            if (target["cid"] is not None and cid != target["cid"]) or (target["mid"] is not None and mid != target["mid"]):
+                raise ProtocolError("Selected mouse changed identity — refresh before writing")
             model = _model_info(cid, mid, dev)
+            if not model["recognized"] or not model["writable"] or model["family"] not in ("ultra", "step50"):
+                raise ProtocolError(f"Unrecognized controller identity (CID {cid}, MID {mid}) — writes disabled (read-only)")
+            if target["layout"] is not None and model["protocol_layout"] != target["layout"]:
+                raise ProtocolError("Selected mouse protocol layout changed — refresh before writing")
             return tr, dev, model
-        except Exception as exc:
+        except Exception:
             tr.close()
-            last_err = exc
-    raise last_err or DeviceNotFound("No accessible ATK mouse found")
+            raise
+
+    accessible = [d for d in devs if d["accessible"]]
+    if not accessible:
+        raise PermissionDenied(f"Permission denied for {devs[0]['path']}")
+    if len(accessible) > 1:
+        raise ProtocolError("Multiple ATK devices detected — pass --path/--vid/--pid/--cid/--mid/--layout")
+    dev = accessible[0]
+    tr = HidTransport(dev["path"])
+    try:
+        tr.open()
+        live_ids = _read_hidraw_vid_pid(dev["path"])
+        if live_ids is None or live_ids != (dev["vid"], dev["pid"]):
+            raise DeviceNotFound("Device changed during open — retry")
+        cid, mid = tr.read_identity()
+        model = _model_info(cid, mid, dev)
+        if not model["recognized"] or not model["writable"] or model["family"] not in ("ultra", "step50"):
+            raise ProtocolError(f"Unrecognized controller identity (CID {cid}, MID {mid}) — writes disabled (read-only)")
+        return tr, dev, model
+    except Exception:
+        tr.close()
+        raise
 
 
 def _write_adv_pair(tr: HidTransport, offset: int, value: int, label: str) -> None:
@@ -770,6 +912,12 @@ def _write_adv_pair(tr: HidTransport, offset: int, value: int, label: str) -> No
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="atk-a9-ctl", description="ATK Dragonfly A9 Linux configurator")
+    parser.add_argument("--path", type=str, default=None, help="Bind write to exact /dev/hidrawN node")
+    parser.add_argument("--vid", type=str, default=None, help="Expected USB vendor ID (hex)")
+    parser.add_argument("--pid", type=str, default=None, help="Expected USB product ID (hex)")
+    parser.add_argument("--cid", type=int, default=None, help="Expected controller CID")
+    parser.add_argument("--mid", type=int, default=None, help="Expected controller MID")
+    parser.add_argument("--layout", choices=("ultra", "step50"), default=None, help="Expected protocol layout")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_status = sub.add_parser("status", help="Show mouse status")
@@ -834,9 +982,11 @@ def main(argv: list[str]) -> int:
             dev = st["device"]
             bat = st["battery"]
             cfg = st["config"]
-            print(f"{dev['model_name']} ({dev['sensor']}) · {st['link']}")
+            print(f"{dev['model_name']}" + (f" ({dev['sensor']})" if dev.get("sensor") else "") + f" · {st['link']}")
             if not st["online"] or not cfg:
                 print(st["error"])
+                if st["online"] and bat.get("percent") is not None:
+                    print(f"Battery : {bat['percent']}%" + (" (charging)" if bat["charging"] else "") + (f" · {bat['voltage_mv']} mV" if bat["voltage_mv"] else ""))
                 return 0
             print(f"Battery : {bat['percent']}%" + (" (charging)" if bat["charging"] else "") + (f" · {bat['voltage_mv']} mV" if bat["voltage_mv"] else ""))
             print(f"DPI     : {cfg['dpi']['stages'][cfg['dpi']['current']]} (stage {cfg['dpi']['current'] + 1}/{len(cfg['dpi']['stages'])}: {cfg['dpi']['stages']})")
@@ -844,7 +994,23 @@ def main(argv: list[str]) -> int:
         return 0
 
     try:
-        tr, _dev, model = _open_active()
+        has_binding = any(v is not None for v in (args.path, args.vid, args.pid, args.cid, args.mid, args.layout))
+        target = None
+        if has_binding:
+            if any(v is None for v in (args.path, args.vid, args.pid, args.cid, args.mid, args.layout)):
+                raise ProtocolError("Incomplete device binding — specify all of --path, --vid, --pid, --cid, --mid, and --layout")
+            target = {
+                "path": args.path,
+                "vid": _parse_hex_id(args.vid, "VID"),
+                "pid": _parse_hex_id(args.pid, "PID"),
+                "cid": args.cid,
+                "mid": args.mid,
+                "layout": args.layout,
+            }
+        tr, _dev, model = _open_active(target)
+        if not model["recognized"] or not model["writable"] or model["protocol_layout"] not in ("ultra", "step50"):
+            tr.close()
+            raise ProtocolError("Device identity is not writable (read-only mode)")
         with tr:
             if args.cmd == "dpi":
                 system = tr.read_eeprom(ADDR_SYSTEM, 10)

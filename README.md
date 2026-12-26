@@ -29,7 +29,7 @@ Supports COMPX `0xFF02` HID devices with USB vendor IDs `0x373B` and `0x3554`, i
 | ATK Dragonfly A9 Ultimate | PAW3950Ultra | 10 – 42,000 | 8000 Hz |
 | ATK Dragonfly A9 NB Ultra | PAW3950Ultra | 10 – 42,000 | 8000 Hz |
 
-Other compatible COMPX `0xFF02` receivers/mice under those vendor IDs are detected automatically.
+Other compatible COMPX `0xFF02` receivers/mice under those vendor IDs are detected for basic read-only status (model/battery), while persistent configuration writes are enabled only for recognized `(CID, MID)` identities above and bound strictly to the selected `/dev/hidraw*`, VID/PID, CID/MID, and protocol layout.
 
 ## Installation
 

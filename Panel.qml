@@ -29,7 +29,8 @@ Panel {
   property string pendingArmed: ""
   property string activeTab: "settings"
   property int optimisticDpi: -1
-  property var queuedArgs: null
+  property bool preserveActionError: false
+  property var queuedAction: null
 
   readonly property bool connected: !!(status && status.connected)
   readonly property bool online: !!(status && status.connected && status.online !== false)
@@ -39,6 +40,8 @@ Panel {
   readonly property var bat: (status && status.battery) ? status.battery : ({})
   readonly property var cfg: (status && status.config) ? status.config : null
   readonly property var dpiCfg: (cfg && cfg.dpi) ? cfg.dpi : null
+  readonly property bool recognized: !!(online && dev && dev.recognized === true)
+  readonly property bool writable: !!(online && status && status.writable === true && dev && dev.writable === true && dev.path && dev.vid && dev.pid && dev.cid !== null && dev.cid !== undefined && dev.mid !== null && dev.mid !== undefined && dev.protocol_layout)
 
   readonly property bool showBattery: online && bat.percent !== null && bat.percent !== undefined && isFinite(Number(bat.percent))
   readonly property bool isCharging: online && !!bat.charging
@@ -98,22 +101,56 @@ Panel {
     if (!statusProc.running && !actionProc.running) statusProc.running = true
   }
 
+  function targetArgs() {
+    if (!root.writable) return null
+    return [
+      "--path", String(dev.path),
+      "--vid", String(dev.vid),
+      "--pid", String(dev.pid),
+      "--cid", String(dev.cid),
+      "--mid", String(dev.mid),
+      "--layout", String(dev.protocol_layout)
+    ]
+  }
+
+  function sameBinding(a, b) {
+    if (!a || !b || a.length !== b.length) return false
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false
+    }
+    return true
+  }
+
   function updateStatus(raw) {
     var next = Model.parseStatus(raw)
     if (!next) return
     status = next
     optimisticDpi = -1
-    error = (next.error && next.connected && next.online) ? Model.sanitizeText(next.error) : ""
+    if (next.error && next.connected && next.online) {
+      error = Model.sanitizeText(next.error)
+      preserveActionError = false
+    } else if (!preserveActionError) {
+      error = ""
+    }
   }
 
   function run(args) {
+    var binding = root.targetArgs()
+    if (!binding) {
+      queuedAction = null
+      preserveActionError = true
+      error = strings.t("hint.readOnly")
+      root.refresh()
+      return
+    }
     if (actionProc.running) {
-      queuedArgs = args
+      queuedAction = { binding: binding, args: args }
       return
     }
     error = ""
+    preserveActionError = false
     busy = true
-    actionProc.command = root.cli.concat(args)
+    actionProc.command = root.cli.concat(binding, args)
     actionProc.running = true
   }
 
@@ -155,7 +192,7 @@ Panel {
 
   Timer { id: disarm; interval: 4000; onTriggered: root.pendingArmed = "" }
 
-  onOpenedChanged: if (opened) { error = ""; pendingArmed = ""; optimisticDpi = -1; refresh() }
+  onOpenedChanged: if (opened) { error = ""; preserveActionError = false; pendingArmed = ""; optimisticDpi = -1; queuedAction = null; refresh() }
 
   // Refresh immediately when USB/HID input devices connect or disconnect.
   Connections {
@@ -183,16 +220,33 @@ Panel {
       waitForEnd: true
       onStreamFinished: {
         var t = String(text || "").trim()
-        if (t !== "") root.error = Model.sanitizeText(t.replace(/^atk-a9-ctl:\s*/, ""))
+        if (t !== "") {
+          root.error = Model.sanitizeText(t.replace(/^atk-a9-ctl:\s*/, ""))
+          root.preserveActionError = true
+        }
       }
     }
-    onExited: function() {
-      if (root.queuedArgs) {
-        var nextArgs = root.queuedArgs
-        root.queuedArgs = null
-        actionProc.command = root.cli.concat(nextArgs)
-        actionProc.running = true
+    onExited: function(code, exitStatus) {
+      var ok = (code === 0 && exitStatus === 0)
+      if (!ok) {
+        // Drop queued writes and immediately re-probe if the device disappeared or changed.
+        root.queuedAction = null
+        root.optimisticDpi = -1
+        root.preserveActionError = true
+        root.busy = false
+        root.refresh()
         return
+      }
+      if (root.queuedAction) {
+        var nextItem = root.queuedAction
+        root.queuedAction = null
+        if (root.sameBinding(nextItem.binding, root.targetArgs())) {
+          actionProc.command = root.cli.concat(nextItem.binding, nextItem.args)
+          actionProc.running = true
+          return
+        }
+        root.error = strings.t("hint.deviceChanged")
+        root.preserveActionError = true
       }
       root.busy = false
       root.refresh()
@@ -265,7 +319,7 @@ Panel {
     tooltipText: root.barTooltip
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
-        if (root.online && root.stages.length > 1) root.cycleStage()
+        if (root.writable && root.stages.length > 1) root.cycleStage()
         else root.refresh()
         return
       }
@@ -403,15 +457,17 @@ Panel {
           }
         }
 
-        // ---------- Offline / permission notice ----------
+        // ---------- Offline / read-only / permission notice ----------
         Text {
-          visible: !root.connected || !root.online
+          visible: !root.connected || !root.online || !root.recognized
           width: parent.width
           wrapMode: Text.WordWrap
           textFormat: Text.PlainText
           text: root.connected && !root.online
             ? strings.t("hint.asleep")
-            : ((root.status && root.status.error) ? Model.sanitizeText(root.status.error) : strings.t("hint.notConnected"))
+            : (root.online && !root.recognized
+                ? ((root.status && root.status.error) ? Model.sanitizeText(root.status.error) : strings.t("hint.readOnly"))
+                : ((root.status && root.status.error) ? Model.sanitizeText(root.status.error) : strings.t("hint.notConnected")))
           color: root.dimForeground
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
@@ -432,7 +488,7 @@ Panel {
 
         // ---------- Tab switcher ----------
         Row {
-          visible: !!root.cfg
+          visible: !!root.cfg && root.writable
           width: parent.width
           spacing: Style.space(6)
           readonly property real cellWidth: (width - spacing) / 2
@@ -461,7 +517,7 @@ Panel {
           }
         }
 
-        PanelSeparator { foreground: root.foreground; visible: !!root.cfg }
+        PanelSeparator { foreground: root.foreground; visible: !!root.cfg && root.writable }
 
         // ============================================================
         // TAB 1: SETTINGS (DPI, Polling, Sensor, Power & Lighting)
@@ -469,7 +525,7 @@ Panel {
         Column {
           width: parent.width
           spacing: Style.space(9)
-          visible: !!root.cfg && root.activeTab === "settings"
+          visible: !!root.cfg && root.writable && root.activeTab === "settings"
 
           // ---------- DPI stages ----------
           Item {
@@ -819,7 +875,7 @@ Panel {
         Column {
           width: parent.width
           spacing: Style.space(8)
-          visible: !!root.cfg && root.activeTab === "buttons"
+          visible: !!root.cfg && root.writable && root.activeTab === "buttons"
 
           PanelSectionHeader {
             text: strings.t("section.buttons")
@@ -870,7 +926,7 @@ Panel {
         Row {
           width: parent.width
           spacing: Style.space(6)
-          readonly property bool showReset: !!root.cfg && root.activeTab === "buttons"
+          readonly property bool showReset: !!root.cfg && root.writable && root.activeTab === "buttons"
           readonly property real cellWidth: showReset ? (width - spacing) / 2 : width
 
           Button {

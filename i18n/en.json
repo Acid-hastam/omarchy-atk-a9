@@ -14,6 +14,8 @@
   "hint.granted": "Access granted — replug the mouse or receiver if needed",
   "hint.busy": "Still talking to the mouse — try again in a second",
   "hint.noCli": "Could not run bin/atk-a9-ctl — is python3 installed?",
+  "hint.readOnly": "Unrecognized controller identity — read-only mode (writes disabled).",
+  "hint.deviceChanged": "Selected mouse changed — refreshed before applying further writes.",
   "section.dpi": "DPI stages",
   "dpi.add": "Add stage",
   "dpi.remove": "Remove last stage",
